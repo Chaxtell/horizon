@@ -30,14 +30,8 @@ pub(super) fn compile(
     let runtime_deps = runtime.join("deps");
     let search =
         |edition: &str| prebuilt::rustc_with(rust, &[&deps, &host, &runtime_deps, out], edition);
-    let mut libraries = HashMap::new();
-    for (package, name) in api::PACKAGES {
-        if package != api::INTERNALS_PACKAGE {
-            libraries.insert(name, prebuilt::library(&runtime_deps, name)?);
-        }
-    }
-    libraries.insert("mod_vocab", prebuilt::library(&runtime_deps, "mod_vocab")?);
-    let mut rlibs: HashMap<&str, PathBuf> = HashMap::new();
+    let libraries = prebuilt::sdk_libraries(&runtime_deps, projects)?;
+    let mut rlibs = HashMap::new();
     for (n, &index) in resolution.order.iter().enumerate() {
         let project = &projects[index];
         on_mod(&project.bundle.manifest.id, n + 1, resolution.order.len());
@@ -62,7 +56,8 @@ pub(super) fn compile(
     }
     let mut installed = prebuilt::runtime_libraries(rust, &sdk, runtime)?;
     for &index in &resolution.order {
-        installed.push(rlibs[projects[index].bundle.manifest.id.as_str()].clone());
+        let id = projects[index].bundle.manifest.id.as_str();
+        installed.push(rlibs.remove(id).expect("compiled in resolution order").path);
     }
     Ok((runtime.join(BIN).join(crate::backend::CLIENT), installed))
 }

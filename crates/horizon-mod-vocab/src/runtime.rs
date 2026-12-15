@@ -253,6 +253,16 @@ pub(crate) fn listened(hook: generated::HookId) -> bool {
         || installed().is_some_and(|installed| installed.subscribers.contains_any(hook as usize))
 }
 
+pub(crate) fn listening_mods(hook: generated::HookId) -> Vec<&'static str> {
+    installed().map_or_else(Vec::new, |installed| {
+        installed
+            .subscribers
+            .indices(hook as usize)
+            .map(|index| installed.mods[index].id)
+            .collect()
+    })
+}
+
 pub(crate) fn enabled_listened(hook: generated::HookId) -> bool {
     patched(hook)
         || installed().is_some_and(|installed| {
@@ -271,8 +281,8 @@ pub(crate) fn set_mod_enabled(id: &str, on: bool) -> bool {
     let mut found = false;
     for (entry, disabled) in installed.mods.iter().zip(&*installed.disabled) {
         if entry.id == id {
-            if disabled.swap(!on, std::sync::atomic::Ordering::Relaxed) == on {
-                MODS_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if disabled.swap(!on, std::sync::atomic::Ordering::Release) == on {
+                MODS_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Release);
                 if !on {
                     horizon_mod_runtime::water_tickets::remove_owner(id);
                 }
@@ -289,7 +299,7 @@ static MODS_SWITCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// The count of mod switches so far.
 pub(crate) fn mods_switched() -> u64 {
-    MODS_SWITCHED.load(std::sync::atomic::Ordering::Relaxed)
+    MODS_SWITCHED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Whether an installed mod subscribes to an injected hook.
@@ -341,6 +351,31 @@ pub(crate) fn entered_with_id(
     hook: &'static str,
 ) -> impl Iterator<Item = (&'static str, &'static dyn Hooks)> {
     entered_subscribers(hook_id, hook).map(|entry| (entry.id, &*entry.hooks))
+}
+
+/// [`entered_with_id`] for the one mod whose `[mod] id` is `owner`: the hook is not called on any
+/// other mod, so they are never handed what the event carries. For a hook that names the mod it
+/// asks (`owner = "<argument>"` with `answered_by = "mod"`).
+pub(crate) fn entered_owned_with_id<'a>(
+    hook_id: generated::HookId,
+    hook: &'static str,
+    owner: &'a str,
+) -> impl Iterator<Item = (&'static str, &'static dyn Hooks)> + 'a {
+    let mut crash_guard = crate::dispatch_scope::ModGuard::empty();
+    let scope = crate::dispatch_scope::snapshot();
+    listening(hook_id)
+        .filter(move |(_, entry)| entry.id == owner)
+        .map(move |(_, entry)| {
+            scope.replace(
+                &mut crash_guard,
+                crate::content::crash::ModCall {
+                    id: entry.id,
+                    hook,
+                    part: None,
+                },
+            );
+            (entry.id, &*entry.hooks)
+        })
 }
 
 /// A hook's enabled subscribers in dispatch order (descending priority, then dependency order),
@@ -560,6 +595,17 @@ mod patched_tests {
         assert!(super::enabled_listened(HookId::ClientChat));
         assert!(crate::__private::has_part_hook(HookId::CraftingRemainder));
         assert!(crate::__private::has_scoped_hook(HookId::CraftingRemainder));
+        // The per-key gates answer true too, so a caller that re-checks the
+        // key (item, menu, block entity, block) still calls the patched
+        // native function with no part attached.
+        assert!(crate::__private::item_listens(
+            HookId::CraftingRemainder,
+            "minecraft:stone"
+        ));
+        assert!(!crate::__private::item_listens(
+            HookId::ClientChatReceived,
+            "minecraft:stone"
+        ));
         assert!(!super::listened(HookId::ClientChatReceived));
         assert!(!crate::__private::has_part_hook(HookId::ClientChatReceived));
     }
